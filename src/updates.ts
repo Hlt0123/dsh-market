@@ -506,17 +506,34 @@ export async function readVersionMaturity(name: string, version: string, profile
   }
 }
 
+// In-memory ETag cache for npm registry responses (#incremental-update-check).
+// Keyed by full request URL; stores the response body and the ETag header so
+// subsequent checks can send `If-None-Match` and receive a 304 without body.
+const etagCache = new Map<string, { etag: string; body: unknown }>()
+
 async function fetchJson(url: string, allowNotFound = false): Promise<unknown> {
   // Through the proxy when one is configured: Node's global fetch ignores
   // HTTP_PROXY, so on a machine whose route out is a local proxy every
   // update check silently took the slow path — or none at all.
+  const cached = etagCache.get(url)
+  const headers: Record<string, string> = { accept: 'application/json', 'user-agent': 'dsh-market' }
+  if (cached?.etag !== undefined) headers['if-none-match'] = cached.etag
   const res = await marketFetch(url, {
-    headers: { accept: 'application/json', 'user-agent': 'dsh-market' },
+    headers,
     signal: AbortSignal.timeout(10_000),
   })
+  if (res.status === 304 && cached !== undefined) {
+    // Not modified — reuse cached body.
+    return cached.body
+  }
   if (allowNotFound && res.status === 404) return undefined
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json() as unknown
+  const body = await res.json() as unknown
+  const etag = res.headers.get('etag')
+  if (etag !== null) {
+    etagCache.set(url, { etag, body })
+  }
+  return body
 }
 
 /**
